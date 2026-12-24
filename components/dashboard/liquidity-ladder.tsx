@@ -16,7 +16,7 @@ export function LiquidityLadder() {
         <Card className="h-full">
             <PanelHeader icon={Layers} title="Market Depth" />
             <PanelStatus query={query} empty={levels.length === 0} emptyText="No order book snapshots are stored.">
-                <div className="flex min-h-64 flex-1 flex-col p-4">
+                <div className="flex min-h-0 flex-1 flex-col p-4">
                     <div className="flex flex-1 items-end gap-1">
                         {levels.map((level, i) => {
                             const isBid = level.type === "bid"

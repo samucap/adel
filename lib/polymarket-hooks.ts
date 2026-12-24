@@ -1,83 +1,120 @@
 /* ═══════════════════════════════════════════════════════════════
    TanStack Query Hooks
-   Centralized data-fetching hooks with 5-min stale time,
-   background refetch, and error boundaries.
+   Centralized data-fetching hooks with interval-aware freshness,
+   per-token caching, and background refetch.
    ═══════════════════════════════════════════════════════════════ */
 
-import {
-    useQuery,
-    useQueries,
-    type UseQueryOptions,
-} from "@tanstack/react-query";
+import { useMemo } from "react";
+import { useQuery, useQueries } from "@tanstack/react-query";
 import {
     fetchPriceHistory,
     fetchOrderbooks,
-    fetchTokenIdsForOutcomes,
     fetchTopHolders,
     type TokenIdMapping,
-    fetchMultiPriceHistory,
 } from "./polymarket-api";
-import type { MultiPriceResponse, PricePoint, Orderbook, Outcome, TopHoldersResponse } from "@/types";
+import { parseClobTokenIds } from "./market-outcomes";
+import type { PricePoint, Orderbook, Outcome, TopHoldersResponse } from "@/types";
 
-// ── Interval to Fidelity Mapping ────────────────────────────────
-//TODO: REVIEW
-const INTERVAL_FIDELITY_MAP: Record<string, number> = {
-    "1h": 1,
-    "6h": 1,
-    "1d": 10,
-    "1w": 480,
-    "1m": 720,
-    "max": 1440,
+// ── Interval-Aware Freshness (staleTime) ────────────────────────
+export const INTERVAL_STALE_TIME_MS: Record<string, number> = {
+    "1h": 60_000,       // 1 min
+    "6h": 60_000,       // 1 min
+    "1d": 5 * 60_000,   // 5 min
+    "1w": 5 * 60_000,   // 5 min
+    "1m": 15 * 60_000,  // 15 min
+    "max": 15 * 60_000, // 15 min
 };
 
 // ── Token ID Resolution for Outcomes ──────────────────────────
 export function useMarketTokenIds(outcomes: Outcome[]) {
     return useQuery<TokenIdMapping[]>({
-        queryKey: ["tokenIds"],
+        queryKey: ["tokenIds", outcomes.map((o) => o.id ?? o.clobTokenIds).join(",")],
         queryFn: async () => {
             return outcomes.map((outcome, i) => {
-                const clobTokenIds = JSON.parse(outcome.clobTokenIds) as string[];
+                const [yesId, noId] = parseClobTokenIds(outcome.clobTokenIds);
                 return {
-                    marketId: outcome.id || '',
-                    conditionId: '',
-                    clobTokenId: clobTokenIds[0] || '',
-                    clobTokenIdNo: clobTokenIds[1] || '',
+                    marketId: outcome.id || "",
+                    conditionId: "",
+                    clobTokenId: yesId,
+                    clobTokenIdNo: noId,
                     outcomeIndex: i,
                 };
             });
         },
         staleTime: Infinity,
-        enabled: !!outcomes,
+        enabled: outcomes.length > 0,
     });
 }
 
-// ── Single Price History ──────────────────────────────────────
-export function usePriceHistory(tokenId: string, fidelity: number = 60, interval: string = "1m") {
+// ── Single Price History (Data API v2) ────────────────────────
+export function usePriceHistory(tokenId: string, interval: string = "1d") {
+    const staleTime = INTERVAL_STALE_TIME_MS[interval] ?? 5 * 60_000;
     return useQuery<PricePoint[]>({
-        queryKey: ["priceHistory", tokenId, fidelity, interval],
-        queryFn: () => fetchPriceHistory(tokenId, fidelity, interval),
-        staleTime: Infinity,
-        enabled: !!tokenId,
+        queryKey: ["priceHistory", tokenId, interval],
+        queryFn: () => fetchPriceHistory(tokenId, interval),
+        staleTime,
+        enabled: Boolean(tokenId),
+        refetchOnWindowFocus: false,
     });
 }
 
-// ── Multi-Outcome Price History ───────────────────────────────
-export function useMultiPriceHistory(
+// ── Visible Outcomes Per-Token Price Histories ────────────────
+export function useVisiblePriceHistories(
     tokenIds: string[],
-    interval: string = "1m"
+    interval: string = "1d"
 ) {
-    const fidelity = INTERVAL_FIDELITY_MAP[interval] || 60;
-    return useQuery<MultiPriceResponse>({
-        queryKey: ["multiPriceHistory", tokenIds, fidelity, interval],
-        queryFn: () => fetchMultiPriceHistory(tokenIds, fidelity, interval),
-        staleTime: Infinity,
-    })
+    const uniqueTokenIds = useMemo(
+        () => Array.from(new Set(tokenIds.filter(Boolean))),
+        [tokenIds],
+    );
+    const staleTime = INTERVAL_STALE_TIME_MS[interval] ?? 5 * 60_000;
+
+    const queries = useQueries({
+        queries: uniqueTokenIds.map((tokenId) => ({
+            queryKey: ["priceHistory", tokenId, interval] as const,
+            queryFn: () => fetchPriceHistory(tokenId, interval),
+            staleTime,
+            enabled: Boolean(tokenId),
+            refetchOnWindowFocus: false,
+        })),
+    });
+
+    const historyByToken = useMemo(() => {
+        const map: Record<string, PricePoint[]> = {};
+        uniqueTokenIds.forEach((tokenId, i) => {
+            const data = queries[i]?.data;
+            if (data) {
+                map[tokenId] = data;
+            }
+        });
+        return map;
+    }, [uniqueTokenIds, queries]);
+
+    const fetchingTokenIds = useMemo(() => {
+        const set = new Set<string>();
+        uniqueTokenIds.forEach((tokenId, i) => {
+            if (queries[i]?.isFetching) {
+                set.add(tokenId);
+            }
+        });
+        return set;
+    }, [uniqueTokenIds, queries]);
+
+    const isLoadingAny = queries.some((q) => q.isPending);
+    const isFetchingAny = queries.some((q) => q.isFetching);
+
+    return {
+        historyByToken,
+        fetchingTokenIds,
+        isLoadingAny,
+        isFetchingAny,
+    };
 }
 
 // ── Batch Orderbooks ────────────────────────────────────────────
 export function useOrderbooks(tokenIds: string[]) {
     return useQuery<Orderbook[]>({
-        queryKey: ["batchOrderbooks", tokenIds.sort().join(",")],
+        queryKey: ["batchOrderbooks", [...tokenIds].sort().join(",")],
         queryFn: () => fetchOrderbooks(tokenIds),
         staleTime: 10_000, // 10s — orderbooks move fast
         enabled: tokenIds.length > 0,
@@ -88,11 +125,9 @@ export function useOrderbooks(tokenIds: string[]) {
 // ── Top Holders ─────────────────────────────────────────────────
 export function useTopHolders(conditionIds: string[], limit: number = 20) {
     return useQuery<TopHoldersResponse>({
-        queryKey: ["topHolders", conditionIds.sort().join(","), limit],
+        queryKey: ["topHolders", [...conditionIds].sort().join(","), limit],
         queryFn: () => fetchTopHolders(conditionIds, limit),
         staleTime: 5 * 60 * 1000, // 5 minutes
         enabled: conditionIds.length > 0,
     });
 }
-
-// Event descriptions now come from events-v2 subtitle field

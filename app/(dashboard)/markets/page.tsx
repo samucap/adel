@@ -5,7 +5,14 @@ import { MarketFeed } from "@/components/market-feed/market-feed"
 import { useMarketStore } from "@/stores/marketStore"
 
 export default function MarketsPage() {
-    const { events, eventsLoading, eventsError } = useMarketStore();
+    const {
+        events,
+        eventsLoading,
+        loadingMore,
+        eventsError,
+        hasMore,
+        loadMoreEvents,
+    } = useMarketStore();
 
     return (
         <div className="flex flex-col gap-3">
@@ -15,13 +22,18 @@ export default function MarketsPage() {
 
             {eventsLoading ? (
                 <div className="animate-pulse py-12 text-center text-sm text-muted-foreground">Loading markets...</div>
-            ) : eventsError ? (
+            ) : eventsError && events.length === 0 ? (
                 <div className="py-12 text-center">
                     <div className="mb-2 text-negative">Failed to load markets</div>
                     <div className="text-sm text-muted-foreground">{eventsError}</div>
                 </div>
             ) : (
-                <MarketFeed events={events} />
+                <MarketFeed
+                    events={events}
+                    hasMore={hasMore}
+                    loadingMore={loadingMore}
+                    onLoadMore={loadMoreEvents}
+                />
             )}
         </div>
     )

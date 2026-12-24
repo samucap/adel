@@ -1,5 +1,4 @@
 import React from 'react'
-import { useEventStore } from '@/stores/eventStore'
 import { parseBookSide, type BookSide } from '@/lib/orderbook'
 
 export interface OrderbookUpdate {
@@ -8,6 +7,9 @@ export interface OrderbookUpdate {
   asks: Array<{ price: number; size: number }>
   bids: Array<{ price: number; size: number }>
   timestamp: number
+  epoch?: string
+  sequence?: number
+  lastTradePrice?: number
 }
 
 export interface OrderbookDelta {
@@ -17,6 +19,8 @@ export interface OrderbookDelta {
   size: number
   side: BookSide
   timestamp: number
+  epoch?: string
+  seq?: number
 }
 
 export interface PriceUpdate {
@@ -52,11 +56,18 @@ class PolymarketWebSocketService {
   private subscribedAssetIds = new Set<string>()
   private assetRefCounts = new Map<string, number>()
 
+  // Cache latest snapshot & last trade per asset so late-mounting listeners don't miss initial dumps
+  private latestSnapshots = new Map<string, OrderbookUpdate>()
+  private latestTrades = new Map<string, TradeUpdate>()
+  private hasConnectedBefore = false
+  private hasSentInitialSub = false
+
   // Callbacks for different update types
   private orderbookCallbacks = new Set<WebSocketCallback<OrderbookUpdate>>()
   private orderbookDeltaCallbacks = new Set<WebSocketCallback<OrderbookDelta>>()
   private priceCallbacks = new Set<WebSocketCallback<PriceUpdate>>()
   private tradeCallbacks = new Set<WebSocketCallback<TradeUpdate>>()
+  private reconnectCallbacks = new Set<() => void>()
 
   // Polymarket WebSocket URL with /ws/market path
   private readonly WS_URL = process.env.NEXT_PUBLIC_POLYMARKET_WS_URL || 'wss://ws-subscriptions-clob.polymarket.com/ws/market'
@@ -88,11 +99,18 @@ class PolymarketWebSocketService {
       }, 10000)
 
       this.ws.onopen = () => {
+        const isReconnect = this.hasConnectedBefore
+        this.hasConnectedBefore = true
         this.isConnecting = false
         this.reconnectAttempts = 0
         if (this.connectionTimeout) {
           clearTimeout(this.connectionTimeout)
           this.connectionTimeout = null
+        }
+
+        if (isReconnect) {
+          this.latestSnapshots.clear()
+          this.reconnectCallbacks.forEach((cb) => cb())
         }
 
         // Start PING heartbeat (every 10 seconds as per docs)
@@ -109,8 +127,14 @@ class PolymarketWebSocketService {
         }
 
         try {
-          const message = JSON.parse(event.data)
-          this.handleMessage(message)
+          const parsed = JSON.parse(event.data)
+          // Polymarket WS sends initial orderbook dumps as a JSON array of `book` messages
+          const frames = Array.isArray(parsed) ? parsed : [parsed]
+          for (const frame of frames) {
+            if (frame && typeof frame === 'object') {
+              this.handleMessage(frame)
+            }
+          }
         } catch (error) {
           console.error('Failed to parse WebSocket message:', error)
         }
@@ -118,6 +142,7 @@ class PolymarketWebSocketService {
 
       this.ws.onclose = (event) => {
         this.isConnecting = false
+        this.hasSentInitialSub = false
         this.stopPingHeartbeat()
         if (this.connectionTimeout) {
           clearTimeout(this.connectionTimeout)
@@ -169,9 +194,11 @@ class PolymarketWebSocketService {
     if (this.subscribedAssetIds.size > 0) {
       const subscriptionMessage = {
         assets_ids: Array.from(this.subscribedAssetIds),
-        type: 'market'
+        type: 'market',
+        initial_dump: true,
       }
       this.ws.send(JSON.stringify(subscriptionMessage))
+      this.hasSentInitialSub = true
     }
   }
 
@@ -248,6 +275,10 @@ class PolymarketWebSocketService {
 
     this.subscribedAssetIds.clear()
     this.assetRefCounts.clear()
+    this.latestSnapshots.clear()
+    this.latestTrades.clear()
+    this.hasConnectedBefore = false
+    this.hasSentInitialSub = false
   }
 
   private attemptReconnect(): void {
@@ -297,21 +328,38 @@ class PolymarketWebSocketService {
   }
 
   private handleOrderbookSnapshot(message: any): void {
-    const { asset_id, market, bids, asks, timestamp } = message
+    const { asset_id, market, bids, asks, timestamp, epoch, sequence, seq, last_trade_price } = message
+    const parsedSeq = typeof sequence === 'number'
+      ? sequence
+      : typeof seq === 'number'
+        ? seq
+        : Number.isFinite(Number(sequence)) && sequence !== undefined && sequence !== null
+          ? Number(sequence)
+          : undefined
+    const parsedLastTrade = Number.isFinite(Number(last_trade_price)) && last_trade_price !== undefined && last_trade_price !== null
+      ? Number(last_trade_price)
+      : undefined
 
     const orderbookUpdate: OrderbookUpdate = {
       marketId: market,
       tokenId: asset_id,
       asks: toLevels(asks),
       bids: toLevels(bids),
-      timestamp: parseInt(timestamp)
+      timestamp: parseInt(timestamp) || Date.now(),
+      epoch: typeof epoch === 'string' ? epoch : undefined,
+      sequence: parsedSeq,
+      lastTradePrice: parsedLastTrade,
+    }
+
+    if (asset_id) {
+      this.latestSnapshots.set(asset_id, orderbookUpdate)
     }
 
     this.orderbookCallbacks.forEach(callback => callback(orderbookUpdate))
   }
 
   private handlePriceChange(message: any): void {
-    const { market, price_changes, timestamp } = message
+    const { market, price_changes, timestamp, epoch: msgEpoch } = message
     if (!Array.isArray(price_changes)) return
 
     // price_change is a level delta (size 0 removes the price), not a full book.
@@ -319,6 +367,17 @@ class PolymarketWebSocketService {
       const side = typeof change?.side === "string" ? parseBookSide(change.side) : null
       const price = parseFloat(change?.price)
       const size = parseFloat(change?.size)
+      const changeEpoch = typeof change?.epoch === 'string'
+        ? change.epoch
+        : typeof msgEpoch === 'string'
+          ? msgEpoch
+          : undefined
+      const changeSeq = typeof change?.seq === 'number'
+        ? change.seq
+        : Number.isFinite(Number(change?.seq)) && change?.seq !== undefined && change?.seq !== null
+          ? Number(change.seq)
+          : undefined
+
       if (side && Number.isFinite(price) && Number.isFinite(size)) {
         const delta: OrderbookDelta = {
           marketId: market,
@@ -326,7 +385,9 @@ class PolymarketWebSocketService {
           price,
           size,
           side,
-          timestamp: parseInt(timestamp)
+          timestamp: parseInt(timestamp) || Date.now(),
+          epoch: changeEpoch,
+          seq: changeSeq,
         }
         this.orderbookDeltaCallbacks.forEach(callback => callback(delta))
       }
@@ -337,7 +398,7 @@ class PolymarketWebSocketService {
         price,
         change24h: 0, // Not provided in price_change events
         volume24h: 0,  // Not provided in price_change events
-        timestamp: parseInt(timestamp)
+        timestamp: parseInt(timestamp) || Date.now()
       }
 
       this.priceCallbacks.forEach(callback => callback(priceUpdate))
@@ -346,14 +407,21 @@ class PolymarketWebSocketService {
 
   private handleTradeExecution(message: any): void {
     const { asset_id, market, price, size, side, timestamp } = message
+    const parsedPrice = parseFloat(price)
+    const parsedSize = parseFloat(size)
+    if (!Number.isFinite(parsedPrice)) return
 
     const tradeUpdate: TradeUpdate = {
       marketId: market,
       tokenId: asset_id,
-      price: parseFloat(price),
-      size: parseFloat(size),
-      side: side.toLowerCase(),
-      timestamp: parseInt(timestamp)
+      price: parsedPrice,
+      size: Number.isFinite(parsedSize) ? parsedSize : 0,
+      side: typeof side === 'string' && side.toLowerCase() === 'sell' ? 'sell' : 'buy',
+      timestamp: parseInt(timestamp) || Date.now()
+    }
+
+    if (asset_id) {
+      this.latestTrades.set(asset_id, tradeUpdate)
     }
 
     this.tradeCallbacks.forEach(callback => callback(tradeUpdate))
@@ -388,49 +456,85 @@ class PolymarketWebSocketService {
     this.tradeCallbacks.forEach(callback => callback(data))
   }
 
-  subscribeToMarket(marketId: string, tokenId: string): void {
-    const next = (this.assetRefCounts.get(tokenId) ?? 0) + 1
-    this.assetRefCounts.set(tokenId, next)
-    this.subscribedAssetIds.add(tokenId)
-    if (next > 1) return
+  subscribeAssets(tokenIds: string[]): void {
+    const newlyAdded: string[] = []
+    for (const tokenId of tokenIds) {
+      if (!tokenId) continue
+      const next = (this.assetRefCounts.get(tokenId) ?? 0) + 1
+      this.assetRefCounts.set(tokenId, next)
+      this.subscribedAssetIds.add(tokenId)
+      if (next === 1) {
+        newlyAdded.push(tokenId)
+      }
+    }
 
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      //console.log(`📋 Queued subscription for asset ${tokenId}`)
+    if (newlyAdded.length === 0) return
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
+
+    if (!this.hasSentInitialSub) {
+      this.sendInitialSubscription()
       return
     }
 
-    // Send dynamic subscription update
-    const subscriptionMessage = {
+    this.ws.send(JSON.stringify({
       operation: 'subscribe',
-      assets_ids: [tokenId]
+      assets_ids: newlyAdded,
+    }))
+  }
+
+  unsubscribeAssets(tokenIds: string[]): void {
+    const removed: string[] = []
+    for (const tokenId of tokenIds) {
+      if (!tokenId) continue
+      const next = (this.assetRefCounts.get(tokenId) ?? 1) - 1
+      if (next > 0) {
+        this.assetRefCounts.set(tokenId, next)
+        continue
+      }
+      this.assetRefCounts.delete(tokenId)
+      this.subscribedAssetIds.delete(tokenId)
+      this.latestSnapshots.delete(tokenId)
+      this.latestTrades.delete(tokenId)
+      removed.push(tokenId)
     }
 
-    this.ws.send(JSON.stringify(subscriptionMessage))
-    //console.log(`📡 Subscribed to asset ${tokenId}`)
+    if (removed.length === 0) return
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
+
+    this.ws.send(JSON.stringify({
+      operation: 'unsubscribe',
+      assets_ids: removed,
+    }))
+  }
+
+  subscribeToMarket(marketId: string, tokenId: string): void {
+    this.subscribeAssets([tokenId])
   }
 
   unsubscribeFromMarket(marketId: string, tokenId: string): void {
-    const next = (this.assetRefCounts.get(tokenId) ?? 1) - 1
-    if (next > 0) {
-      this.assetRefCounts.set(tokenId, next)
-      return
-    }
-    this.assetRefCounts.delete(tokenId)
-    this.subscribedAssetIds.delete(tokenId)
+    this.unsubscribeAssets([tokenId])
+  }
 
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      //console.log(`📋 Queued unsubscription for asset ${tokenId}`)
-      return
-    }
+  /** Force a fresh book snapshot for a single subscribed asset after a sequence gap. */
+  resubscribeAsset(tokenId: string): void {
+    if (!tokenId) return
+    this.latestSnapshots.delete(tokenId)
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
+    this.ws.send(JSON.stringify({ operation: 'unsubscribe', assets_ids: [tokenId] }))
+    this.ws.send(JSON.stringify({ operation: 'subscribe', assets_ids: [tokenId] }))
+  }
 
-    // Send dynamic unsubscription update
-    const unsubscriptionMessage = {
-      operation: 'unsubscribe',
-      assets_ids: [tokenId]
-    }
+  getLatestSnapshot(tokenId: string): OrderbookUpdate | undefined {
+    return this.latestSnapshots.get(tokenId)
+  }
 
-    this.ws.send(JSON.stringify(unsubscriptionMessage))
-    //console.log(`📤 Unsubscribed from asset ${tokenId}`)
+  getLatestTrade(tokenId: string): TradeUpdate | undefined {
+    return this.latestTrades.get(tokenId)
+  }
+
+  onReconnect(callback: () => void): () => void {
+    this.reconnectCallbacks.add(callback)
+    return () => this.reconnectCallbacks.delete(callback)
   }
 
   private resubscribeToAll(): void {
@@ -484,12 +588,10 @@ function toLevels(levels: any): Array<{ price: number; size: number }> {
 // Export singleton instance
 export const polymarketWS = new PolymarketWebSocketService()
 
-// React hook for using WebSocket in components
+// React hook for observing WebSocket connection status
 export function usePolymarketWebSocket() {
-  const { currMkt, selectedOutcome, getCurrentMarketTokenId } = useEventStore()
   const [connectionStatus, setConnectionStatus] = React.useState<'connecting' | 'connected' | 'disconnected' | 'failed'>('disconnected')
   const [subscribedCount, setSubscribedCount] = React.useState(0)
-
 
   // Update connection status and subscription count
   React.useEffect(() => {
@@ -502,56 +604,11 @@ export function usePolymarketWebSocket() {
       setSubscribedCount(polymarketWS.getSubscribedCount())
     }
 
-    // Check status periodically
     const interval = setInterval(updateStatus, 1000)
-    updateStatus() // Initial check
+    updateStatus()
 
     return () => clearInterval(interval)
   }, [])
-
-  React.useEffect(() => {
-    // Only attempt connection if we have a market selected
-    if (currMkt?.id) {
-      polymarketWS.connect()
-    }
-
-    // Capture tokenId at effect setup time to avoid stale closure issues
-    const tokenId = currMkt?.id ? getCurrentMarketTokenId() : null
-
-    let unsubscribeOrderbook: (() => void) | null = null
-    let unsubscribePrice: (() => void) | null = null
-    let unsubscribeTrades: (() => void) | null = null
-
-    if (tokenId) {
-      // For Polymarket, we subscribe to the specific token ID
-      // The marketId is not needed for subscription, just the tokenId
-      polymarketWS.subscribeToMarket('', tokenId)
-
-      // Set up callbacks for real-time updates
-      // TODO: Implement real-time update handling
-      unsubscribeOrderbook = polymarketWS.onOrderbookUpdate((data) => {
-        // Handle orderbook update
-      })
-
-      unsubscribePrice = polymarketWS.onPriceUpdate((data) => {
-        // Handle price update
-      })
-
-      unsubscribeTrades = polymarketWS.onTradeUpdate((data) => {
-        // Handle trade update
-      })
-    }
-
-    return () => {
-      if (tokenId) {
-        polymarketWS.unsubscribeFromMarket('', tokenId)
-      }
-
-      unsubscribeOrderbook?.()
-      unsubscribePrice?.()
-      unsubscribeTrades?.()
-    }
-  }, [currMkt?.id, selectedOutcome])
 
   return {
     isConnected: connectionStatus === 'connected',

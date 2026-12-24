@@ -4,7 +4,7 @@ import { memo, useEffect, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useEventStore } from "@/stores/eventStore"
 import { fetchOrderbooks } from "@/lib/polymarket-api"
-import { applyDelta, applySnapshot, type Book } from "@/lib/orderbook"
+import { applyDelta, applySnapshot, applyTradePrice, type Book } from "@/lib/orderbook"
 import { polymarketWS } from "@/lib/websocket-service"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -31,7 +31,7 @@ const mockComments = [
 ]
 
 export function MarketSidebar() {
-  const { currEv, currMkt, selectedOutcome, getCurrentMarketTokenId } = useEventStore()
+  const { currEv, currMkt, selectedOutcome, setSelectedOutcome, getCurrentMarketTokenId } = useEventStore()
 
   // AI Comment Sentiment State
   const [commentSentiment, setCommentSentiment] = useState<{ loading: boolean, data: string | null, error: string | null }>({ loading: false, data: null, error: null })
@@ -47,23 +47,45 @@ export function MarketSidebar() {
   const [book, setBook] = useState<Book | null>(null)
 
   useEffect(() => {
-    setBook(null)
-    if (!tokenId) return
+    if (!tokenId) {
+      setBook(null)
+      return
+    }
 
-    polymarketWS.connect()
+    // Hydrate immediately if WS already cached a snapshot/trade for this token
+    const cachedSnap = polymarketWS.getLatestSnapshot(tokenId)
+    const cachedTrade = polymarketWS.getLatestTrade(tokenId)
+    if (cachedSnap) {
+      let initial = applySnapshot(cachedSnap)
+      if (cachedTrade) initial = applyTradePrice(initial, cachedTrade.price)
+      setBook(initial)
+    } else {
+      setBook(null)
+    }
+
     polymarketWS.subscribeToMarket("", tokenId)
+    polymarketWS.connect()
     const offSnapshot = polymarketWS.onOrderbookUpdate((update) => {
       if (update.tokenId !== tokenId) return
-      setBook(applySnapshot(update))
+      setBook((prev) => applySnapshot(update, prev))
     })
     const offDelta = polymarketWS.onOrderbookDelta((delta) => {
       if (delta.tokenId !== tokenId) return
       setBook((prev) => (prev ? applyDelta(prev, delta) : prev))
     })
+    const offTrade = polymarketWS.onTradeUpdate((trade) => {
+      if (trade.tokenId !== tokenId) return
+      setBook((prev) => (prev ? applyTradePrice(prev, trade.price) : prev))
+    })
+    const offReconnect = polymarketWS.onReconnect(() => {
+      setBook((prev) => (prev ? { ...prev, needsResync: true } : prev))
+    })
 
     return () => {
       offSnapshot()
       offDelta()
+      offTrade()
+      offReconnect()
       polymarketWS.unsubscribeFromMarket("", tokenId)
     }
   }, [tokenId])
@@ -71,8 +93,14 @@ export function MarketSidebar() {
   useEffect(() => {
     const snap = bookQuery.data?.[0]
     if (!tokenId || !snap) return
-    setBook((prev) => prev ?? applySnapshot(snap))
+    setBook((prev) => (!prev || prev.needsResync ? applySnapshot(snap, prev) : prev))
   }, [bookQuery.data, tokenId])
+
+  useEffect(() => {
+    if (!tokenId || !book?.needsResync) return
+    polymarketWS.resubscribeAsset(tokenId)
+    void bookQuery.refetch()
+  }, [book?.needsResync, tokenId, bookQuery.refetch])
 
   // AI Sentiment Handler
   const handleGenerateSentiment = async () => {
@@ -156,10 +184,26 @@ export function MarketSidebar() {
           <TabsContent value="orderbook" className="m-0 flex min-h-0 flex-1 flex-col">
             <div className="custom-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
               {/* Orderbook Header */}
-              <div className="mb-3 flex items-center justify-between">
-                <Badge variant="outline" className="rounded-sm text-xs">
-                  Live Orderbook
-                </Badge>
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Badge variant="outline" className="shrink-0 rounded-sm text-xs">
+                    Live Orderbook
+                  </Badge>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "shrink-0 rounded-sm font-mono text-2xs uppercase",
+                      selectedOutcome === "YES"
+                        ? "border-positive/40 bg-positive/10 text-positive"
+                        : "border-negative/40 bg-negative/10 text-negative"
+                    )}
+                  >
+                    {selectedOutcome}
+                  </Badge>
+                </div>
+                <span className="truncate text-xs text-muted-foreground" title={currMkt.label}>
+                  {currMkt.label}
+                </span>
               </div>
 
               {/* Orderbook Content - Ladder Layout */}
@@ -179,10 +223,24 @@ export function MarketSidebar() {
             {/* Buy Buttons */}
             <div className="shrink-0 border-t border-border p-4">
               <div className="flex gap-2">
-                <button className="focus-ring flex flex-1 items-center justify-center gap-2 rounded-md bg-positive py-2.5 font-bold text-primary-foreground transition-colors hover:bg-positive/80">
+                <button
+                  type="button"
+                  onClick={() => setSelectedOutcome("YES")}
+                  className={cn(
+                    "focus-ring flex flex-1 items-center justify-center gap-2 rounded-md bg-positive py-2.5 font-bold text-primary-foreground transition-colors hover:bg-positive/80",
+                    selectedOutcome === "YES" && "ring-2 ring-positive/60 ring-offset-1 ring-offset-card"
+                  )}
+                >
                   Buy YES <span className="rounded-sm bg-background/20 px-1.5 py-0.5 font-mono text-2xs">{currMkt ? (currMkt.price * 100).toFixed(1) : '0.0'}¢</span>
                 </button>
-                <button className="focus-ring flex flex-1 items-center justify-center gap-2 rounded-md bg-negative py-2.5 font-bold text-primary-foreground transition-colors hover:bg-negative/80">
+                <button
+                  type="button"
+                  onClick={() => setSelectedOutcome("NO")}
+                  className={cn(
+                    "focus-ring flex flex-1 items-center justify-center gap-2 rounded-md bg-negative py-2.5 font-bold text-primary-foreground transition-colors hover:bg-negative/80",
+                    selectedOutcome === "NO" && "ring-2 ring-negative/60 ring-offset-1 ring-offset-card"
+                  )}
+                >
                   Buy NO <span className="rounded-sm bg-background/20 px-1.5 py-0.5 font-mono text-2xs">{currMkt ? ((1 - currMkt.price) * 100).toFixed(1) : '0.0'}¢</span>
                 </button>
               </div>
@@ -251,9 +309,30 @@ const VISIBLE_LEVELS = 8
 function OrderbookLadder({ book }: { book: Book }) {
   const asks = book.asks.slice(0, VISIBLE_LEVELS)
   const bids = book.bids.slice(0, VISIBLE_LEVELS)
-  const maxSize = Math.max(1, ...asks.map((level) => level.size), ...bids.map((level) => level.size))
+
+  // Cumulative depth starting from the spread outward (shortest at center, cascading wider toward top & bottom)
+  let runningAsk = 0
+  const askCumSizes = asks.map((level) => {
+    runningAsk += level.size
+    return runningAsk
+  })
+  let runningBid = 0
+  const bidCumSizes = bids.map((level) => {
+    runningBid += level.size
+    return runningBid
+  })
+  const maxCumSize = Math.max(1, runningAsk, runningBid)
+
   const bestAsk = asks[0]?.price
   const bestBid = bids[0]?.price
+  const spreadCents =
+    bestAsk !== undefined && bestBid !== undefined
+      ? ((bestAsk - bestBid) * 100).toFixed(1)
+      : null
+  const lastTradeCents =
+    typeof book.lastTradePrice === "number" && Number.isFinite(book.lastTradePrice)
+      ? (book.lastTradePrice * 100).toFixed(1)
+      : null
 
   if (asks.length === 0 && bids.length === 0) {
     return (
@@ -264,38 +343,69 @@ function OrderbookLadder({ book }: { book: Book }) {
   }
 
   return (
-    <div className="flex flex-1 flex-col justify-end gap-0.5">
-      {/* Ascending in the DOM. Reversed so the best (lowest) ask sits on the spread. */}
-      <div className="flex flex-col-reverse gap-0.5">
-        {asks.map((level) => (
-          <OrderbookRow
-            key={level.price}
-            price={level.price}
-            size={level.size}
-            maxSize={maxSize}
-            type="ask"
-          />
-        ))}
+    <div className="flex flex-1 flex-col gap-0.5">
+      {/* Column headers */}
+      <div className="flex items-center justify-between px-2 pb-1 text-2xs font-medium uppercase tracking-wider text-muted-foreground">
+        <span>Price</span>
+        <span>Shares</span>
       </div>
 
-      {bestAsk !== undefined && bestBid !== undefined && (
-        <div className="my-1 border-y border-border py-1 text-center">
-          <div className="font-mono text-2xs text-muted-foreground">
-            Spread: {((bestAsk - bestBid) * 100).toFixed(1)}¢
-          </div>
-        </div>
-      )}
+      {/* Asks: ascending in DOM, reversed visually so asks decrease downward toward the spread (best/lowest ask just above middle row). */}
+      <div className="flex flex-col-reverse gap-0.5">
+        {asks.map((level, i) => {
+          const updatedNonce =
+            book.lastUpdated?.side === "ask" && book.lastUpdated.price === level.price
+              ? book.lastUpdated.nonce
+              : 0
+          return (
+            <OrderbookRow
+              key={level.price}
+              price={level.price}
+              size={level.size}
+              cumSize={askCumSizes[i]}
+              maxCumSize={maxCumSize}
+              type="ask"
+              updatedNonce={updatedNonce}
+            />
+          )
+        })}
+      </div>
 
+      {/* Middle neutral row: Last trade price + current spread */}
+      <div className="my-1 flex items-center justify-between border-y border-border bg-surface-raised/60 px-2 py-1.5 font-mono text-2xs text-muted-foreground">
+        <span>
+          Last:{" "}
+          <span className="font-semibold text-foreground">
+            {lastTradeCents !== null ? `${lastTradeCents}¢` : "—"}
+          </span>
+        </span>
+        <span>
+          Spread:{" "}
+          <span className="font-semibold text-foreground">
+            {spreadCents !== null ? `${spreadCents}¢` : "—"}
+          </span>
+        </span>
+      </div>
+
+      {/* Bids: ordered decreasing by price vertically (best/highest bid just below middle row, lowest at bottom). */}
       <div className="flex flex-col gap-0.5">
-        {bids.map((level) => (
-          <OrderbookRow
-            key={level.price}
-            price={level.price}
-            size={level.size}
-            maxSize={maxSize}
-            type="bid"
-          />
-        ))}
+        {bids.map((level, i) => {
+          const updatedNonce =
+            book.lastUpdated?.side === "bid" && book.lastUpdated.price === level.price
+              ? book.lastUpdated.nonce
+              : 0
+          return (
+            <OrderbookRow
+              key={level.price}
+              price={level.price}
+              size={level.size}
+              cumSize={bidCumSizes[i]}
+              maxCumSize={maxCumSize}
+              type="bid"
+              updatedNonce={updatedNonce}
+            />
+          )
+        })}
       </div>
     </div>
   )
@@ -304,23 +414,41 @@ function OrderbookLadder({ book }: { book: Book }) {
 const OrderbookRow = memo(function OrderbookRow({
   price,
   size,
-  maxSize,
+  cumSize,
+  maxCumSize,
   type,
+  updatedNonce,
 }: {
   price: number
   size: number
-  maxSize: number
+  cumSize: number
+  maxCumSize: number
   type: "bid" | "ask"
+  updatedNonce: number
 }) {
-  const barWidth = Math.min((size / maxSize) * 100, 100)
+  const [flash, setFlash] = useState(false)
+
+  useEffect(() => {
+    if (updatedNonce <= 0) return
+    setFlash(true)
+    const timer = setTimeout(() => setFlash(false), 400)
+    return () => clearTimeout(timer)
+  }, [updatedNonce, size])
+
+  const barWidth = Math.min((cumSize / maxCumSize) * 100, 100)
 
   return (
-    <div className="relative flex items-center gap-2 rounded-sm px-2 py-1 font-mono text-xs transition-colors hover:bg-hover">
-      {/* Depth bar background */}
+    <div
+      className={cn(
+        "relative flex items-center gap-2 rounded-sm px-2 py-1 font-mono text-xs transition-colors hover:bg-hover",
+        flash && (type === "bid" ? "bg-positive/20" : "bg-negative/20")
+      )}
+    >
+      {/* Cumulative depth bar aligned from left so asks & bids cascade smoothly from the spread outward */}
       <div
         className={cn(
-          "absolute inset-y-0 rounded-sm",
-          type === "bid" ? "left-0 bg-positive/20" : "right-0 bg-negative/20"
+          "absolute inset-y-0 left-0 rounded-sm transition-[width] duration-150",
+          type === "bid" ? "bg-positive/18" : "bg-negative/18"
         )}
         style={{ width: `${barWidth}%` }}
       />

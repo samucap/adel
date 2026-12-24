@@ -196,24 +196,14 @@ function buildFilters(draft: DraftFilters): FilterOptions {
         f.start_date_min = daysAgo(days)
     }
 
-    // Min spread → spread_max (cents → basis points)
-    if (draft.minSpread !== "all") {
-        f.spread_max = parseInt(draft.minSpread) * 100
-    }
-
-    // Min volume
+    // Min volume → volume_min
     if (draft.minVolume !== "all") {
-        f.volumeMin = parseInt(draft.minVolume)
+        f.volume_min = parseInt(draft.minVolume)
     }
 
-    // Min liquidity
+    // Min liquidity → liquidity_min
     if (draft.minLiquidity !== "all") {
-        f.liquidityMin = parseInt(draft.minLiquidity)
-    }
-
-    // Min daily reward
-    if (draft.minDailyReward !== "all") {
-        f.rewardMin = parseInt(draft.minDailyReward)
+        f.liquidity_min = parseInt(draft.minLiquidity)
     }
 
     return f

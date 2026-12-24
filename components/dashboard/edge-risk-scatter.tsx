@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect } from "react"
+import { Crosshair } from "lucide-react"
 import { Card } from "@/components/ui/card"
 import { PanelHeader } from "@/components/dashboard/panel-header"
 import { PanelStatus } from "@/components/dashboard/panel-status"
@@ -39,12 +40,12 @@ export function EdgeRiskScatter() {
 
     return (
         <Card className="h-full">
-            <PanelHeader title="Edge vs. Spread" description="Model edge against the stored book spread" />
+            <PanelHeader icon={Crosshair} title="Edge vs. Spread" description="Model edge against the stored book spread" />
             {!mounted || query.isPending ? (
-                <div className="min-h-64 flex-1 animate-pulse bg-muted/40" />
+                <div className="min-h-0 flex-1 animate-pulse bg-muted/40" />
             ) : (
                 <PanelStatus query={query} empty={points.length === 0} emptyText="No edge board rows are stored.">
-                    <div className="relative min-h-64 flex-1 p-2">
+                    <div className="relative min-h-0 flex-1 p-2">
                         <div className="absolute inset-0">
                             <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 200 }}>
                                 <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 0 }}>

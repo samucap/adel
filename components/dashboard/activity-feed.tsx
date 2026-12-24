@@ -5,7 +5,7 @@ import { PanelHeader } from "@/components/dashboard/panel-header"
 import { PanelStatus } from "@/components/dashboard/panel-status"
 import { cn } from "@/lib/utils"
 import { useDashboard, type DashboardActivity } from "@/lib/dashboard"
-import { ArrowUpRight, ArrowDownRight } from "lucide-react"
+import { Activity, ArrowUpRight, ArrowDownRight } from "lucide-react"
 
 export function ActivityFeed() {
     const query = useDashboard<DashboardActivity[]>("/dashboard/activity")
@@ -13,7 +13,7 @@ export function ActivityFeed() {
 
     return (
         <Card className="h-full">
-            <PanelHeader title="Recent Activity" />
+            <PanelHeader icon={Activity} title="Recent Activity" />
             <PanelStatus query={query} empty={activities.length === 0} emptyText="No trades are stored.">
                 <div className="custom-scrollbar min-h-0 flex-1 divide-y divide-border overflow-y-auto">
                     {activities.map((activity) => {

@@ -21,49 +21,49 @@ export default function DashboardPage() {
             <DashboardAlerts />
             <BentoGrid cols={6}>
                 <DashboardStatsRow />
-                <BentoCard size="md">
+                <BentoCard size="row2">
                     <DashboardPanelWrapper
                         panelId="trending"
                         defaultComponent={<TrendingMarketsPanel />}
                     />
                 </BentoCard>
-                <BentoCard size="md">
+                <BentoCard size="row2">
                     <DashboardPanelWrapper
                         panelId="whales"
                         defaultComponent={<WhalesPanel />}
                     />
                 </BentoCard>
-                <BentoCard size="md">
+                <BentoCard size="row2">
                     <DashboardPanelWrapper
                         panelId="activity"
                         defaultComponent={<ActivityFeed />}
                     />
                 </BentoCard>
-                <BentoCard size="xl">
+                <BentoCard size="row3">
                     <DashboardPanelWrapper
                         panelId="treemap"
                         defaultComponent={<MarketTreemap />}
                     />
                 </BentoCard>
-                <BentoCard size="xl">
+                <BentoCard size="row3">
                     <DashboardPanelWrapper
                         panelId="arbitrage"
                         defaultComponent={<ArbitrageHeatmap />}
                     />
                 </BentoCard>
-                <BentoCard size="md">
+                <BentoCard size="row4">
                     <DashboardPanelWrapper
                         panelId="scatter"
                         defaultComponent={<EdgeRiskScatter />}
                     />
                 </BentoCard>
-                <BentoCard size="md">
+                <BentoCard size="row4">
                     <DashboardPanelWrapper
                         panelId="correlation"
                         defaultComponent={<CorrelationNetwork />}
                     />
                 </BentoCard>
-                <BentoCard size="md">
+                <BentoCard size="row4">
                     <DashboardPanelWrapper
                         panelId="liquidity"
                         defaultComponent={<LiquidityLadder />}
@@ -91,8 +91,8 @@ function DashboardStatsRow() {
 
     if (query.isError || !query.data) {
         return (
-            <BentoCard size="xl">
-                <div className="flex h-full items-center justify-between gap-3 p-4">
+            <BentoCard size="stats-full">
+                <div className="flex h-full items-center justify-between gap-3 rounded-lg border border-border bg-card p-4">
                     <p className="text-sm text-negative">Couldn&apos;t load market stats.</p>
                     <button type="button" onClick={() => query.refetch()} className="focus-ring text-xs font-semibold uppercase">
                         Retry

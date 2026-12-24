@@ -20,12 +20,17 @@ async function fetchJSON<T>(url: string, init?: RequestInit, timeoutMs: number =
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
+    const headers: Record<string, string> = {};
+    if (init?.body !== undefined) {
+        headers["Content-Type"] = "application/json";
+    }
+
     try {
         const res = await fetch(url, {
             ...init,
             signal: controller.signal,
             headers: {
-                "Content-Type": "application/json",
+                ...headers,
                 ...init?.headers,
             },
         });
@@ -38,36 +43,59 @@ async function fetchJSON<T>(url: string, init?: RequestInit, timeoutMs: number =
     }
 }
 
-// Market details are now available from events-v2 response, no need for separate API calls
-
-// ── Price History ──────────────────────────────────────────────
-export async function fetchPriceHistory(
-    tokenId: string,
-    fidelity: number = 60,
-    interval: string = "max"
-): Promise<PricePoint[]> {
-    const data = await fetchJSON<{ history: PricePoint[] }>(
-        `${CLOB_API}/prices-history?market=${tokenId}&interval=${interval}&fidelity=${fidelity}`
-    );
-    return data.history;
+// ── Price History (Data API v2) ────────────────────────────────
+interface V2PriceHistoryRow {
+    timestamp: number;
+    price: string | number;
+    resolution_seconds?: number;
 }
 
-// ── Multi-Outcome Price History ───────────────────────────────
-export async function fetchMultiPriceHistory(
-    tokenIds: string[],
-    fidelity: number = 60,
-    interval: string = "max"
-): Promise<MultiPriceResponse> {
-    const data = await fetchJSON<MultiPriceResponse>(
-        `${CLOB_API}/batch-prices-history`, {
-        method: "POST",
-        body: JSON.stringify({
-            markets: tokenIds,
-            interval: interval,
-            fidelity: fidelity,
-        })
-    });
-    return data;
+interface V2PriceHistoryPage {
+    data: V2PriceHistoryRow[] | null;
+    pagination?: {
+        next_cursor?: string | null;
+        has_more?: boolean;
+    };
+}
+
+const VALID_PRICE_INTERVALS = new Set(["1h", "6h", "1d", "1w", "1m", "max", "all"]);
+const MAX_PRICE_HISTORY_PAGES = 5;
+
+export async function fetchPriceHistory(
+    tokenId: string,
+    interval: string = "1d"
+): Promise<PricePoint[]> {
+    const normalizedInterval = VALID_PRICE_INTERVALS.has(interval) ? interval : "1d";
+    const points: PricePoint[] = [];
+    let cursor: string | null | undefined = null;
+
+    for (let page = 0; page < MAX_PRICE_HISTORY_PAGES; page++) {
+        const params = new URLSearchParams({
+            token_id: tokenId,
+            interval: normalizedInterval,
+        });
+        if (cursor) {
+            params.set("cursor", cursor);
+        }
+
+        const res = await fetchJSON<V2PriceHistoryPage>(
+            `${DATA_API}/v2/prices-history?${params.toString()}`
+        );
+
+        const rows = Array.isArray(res.data) ? res.data : [];
+        for (const row of rows) {
+            const ts = Number(row.timestamp);
+            const price = typeof row.price === "number" ? row.price : Number(row.price);
+            if (!Number.isFinite(ts) || !Number.isFinite(price)) continue;
+            const seconds = ts > 1e12 ? Math.floor(ts / 1000) : Math.floor(ts);
+            points.push({ t: seconds, p: price });
+        }
+
+        cursor = res.pagination?.next_cursor ?? null;
+        if (!cursor || !res.pagination?.has_more) break;
+    }
+
+    return points;
 }
 
 // ── Batch Orderbooks ─────────────────────────────────────────────

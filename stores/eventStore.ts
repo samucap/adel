@@ -1,6 +1,11 @@
 import { create } from "zustand";
 import { CleanEvent, Outcome } from "@/types";
 import type { TokenIdMapping } from "@/lib/polymarket-api";
+import {
+  getTopOutcomeIds,
+  parseClobTokenIds,
+  sortOutcomesByYesPrice,
+} from "@/lib/market-outcomes";
 
 export type SelectedOutcome = "YES" | "NO";
 
@@ -79,20 +84,13 @@ export const useEventStore = create<EventStoreState>((set, get) => ({
   // Initialize state from event, optionally setting a specific market
   initializeFromEvent: (event, marketId) => {
     const outcomes = event.displayData.outcomes || [];
+    const sorted = sortOutcomesByYesPrice(outcomes);
     const primaryMarket = marketId
-      ? outcomes.find((o) => o.id === marketId)
-      : outcomes[0] || null;
+      ? outcomes.find((o) => o.id === marketId) || sorted[0] || null
+      : sorted[0] || null;
 
-    const TOP_N = 5;
-    const sorted = outcomes.sort(
-      (a, b) => (b.price || 0) - (a.price || 0),
-    );
-    const visibleIds = new Set(
-      sorted
-        .slice(0, TOP_N)
-        .map((o) => o.id || "")
-        .filter(Boolean),
-    );
+    const TOP_N = 3;
+    const visibleIds = getTopOutcomeIds(outcomes, TOP_N);
 
     set({
       currEv: event,
@@ -108,16 +106,8 @@ export const useEventStore = create<EventStoreState>((set, get) => ({
     const { currMkt, selectedOutcome } = get();
     if (!currMkt?.clobTokenIds) return null;
 
-    try {
-      const tokenIds = JSON.parse(currMkt.clobTokenIds) as string[];
-      // tokenIds[0] = YES token, tokenIds[1] = NO token
-      return selectedOutcome === "YES"
-        ? tokenIds[0] || ""
-        : tokenIds[1] || tokenIds[0] || "";
-    } catch (error) {
-      console.warn("Failed to parse clobTokenIds:", error);
-      return null;
-    }
+    const [yesId, noId] = parseClobTokenIds(currMkt.clobTokenIds);
+    return selectedOutcome === "YES" ? yesId || null : noId || yesId || null;
   },
 
   // Get the opposite outcome for switching

@@ -18,7 +18,7 @@ export function TrendingMarketsPanel() {
         <Card className="h-full">
             <PanelHeader icon={TrendingUp} title="Trending Markets" />
             <PanelStatus query={query} empty={markets.length === 0} emptyText="No markets with 24h volume in the latest snapshot.">
-                <ScrollArea className="flex-1">
+                <ScrollArea className="min-h-0 flex-1 overflow-hidden">
                     <div className="divide-y divide-border">
                         {markets.map((market) => {
                             const up = market.drift > 0
