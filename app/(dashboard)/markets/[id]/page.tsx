@@ -4,10 +4,8 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo } from "react";
 import { useEventStore } from "@/stores/eventStore";
 import { useMarketStore } from "@/stores/marketStore";
-import {
-  useMarketTokenIds,
-  useMultiPriceHistory,
-} from "@/lib/polymarket-hooks";
+import { useVisiblePriceHistories } from "@/lib/polymarket-hooks";
+import { getCanonicalOutcomeId, parseClobTokenIds } from "@/lib/market-outcomes";
 import { seriesVar } from "@/lib/tokens";
 import { EnhancedTradingViewChart } from "@/components/charting/EnhancedTradingViewChart";
 import { MarketSidebar } from "@/components/market/MarketSidebar";
@@ -45,65 +43,88 @@ export default function MarketDetailPage() {
     }
   }, [id, currEv, marketEvents, initializeFromEvent]);
 
-  // Get token IDs for all outcomes
-  const outcomes = currEv?.displayData?.outcomes || [];
-  const tokenMappings = outcomes.map((outcome, i) => {
-    const clobTokenIds = JSON.parse(outcome.clobTokenIds) as string[];
-    return {
-      marketId: outcome.id || '',
-      conditionId: '',
-      clobTokenId: clobTokenIds[0] || '',
-      clobTokenIdNo: clobTokenIds[1] || '',
-      outcomeIndex: i,
-    };
-  });
+  // Canonical outcome metadata (single stable ID + YES/NO CLOB tokens)
+  const outcomeMeta = useMemo(() => {
+    const outcomes = currEv?.displayData?.outcomes || [];
+    return outcomes.map((outcome, index) => {
+      const [yesTokenId, noTokenId] = parseClobTokenIds(outcome.clobTokenIds);
+      const id = getCanonicalOutcomeId(outcome, index);
+      return {
+        id,
+        marketId: outcome.id || id,
+        conditionId: "",
+        clobTokenId: yesTokenId,
+        clobTokenIdNo: noTokenId,
+        outcomeIndex: index,
+        label: outcome.label,
+        color: seriesVar(index),
+      };
+    });
+  }, [currEv]);
 
   // Extract condition IDs for holders API
   const conditionIds = useMemo(
-    () => tokenMappings.map((tm) => tm.conditionId).filter(Boolean),
-    [tokenMappings],
+    () => outcomeMeta.map((tm) => tm.conditionId).filter(Boolean),
+    [outcomeMeta],
   );
 
   // Populate store with resolved token mappings
   useEffect(() => {
-    if (tokenMappings) {
-      tokenMappings.forEach((mapping) => {
-        setOutcomeTokenId(mapping.marketId, mapping);
+    outcomeMeta.forEach((mapping) => {
+      setOutcomeTokenId(mapping.marketId, {
+        marketId: mapping.marketId,
+        conditionId: mapping.conditionId,
+        clobTokenId: mapping.clobTokenId,
+        clobTokenIdNo: mapping.clobTokenIdNo,
+        outcomeIndex: mapping.outcomeIndex,
       });
-    }
-  }, [setOutcomeTokenId]);
+    });
+  }, [outcomeMeta, setOutcomeTokenId]);
 
-  // History for every outcome the toggles can show. Visibility only hides a line.
-  const tokenIds = tokenMappings.map((tm) => tm.clobTokenId).filter(Boolean);
-  const multiPriceQuery = useMultiPriceHistory(tokenIds, chartInterval);
+  // Only fetch YES price history for currently visible outcomes (initially top 3 by YES price)
+  const visibleTokenIds = useMemo(
+    () =>
+      outcomeMeta
+        .filter((m) => visibleOutcomes.has(m.id))
+        .map((m) => m.clobTokenId)
+        .filter(Boolean),
+    [outcomeMeta, visibleOutcomes],
+  );
+  const { historyByToken, fetchingTokenIds, isLoadingAny } =
+    useVisiblePriceHistories(visibleTokenIds, chartInterval);
 
   // ALL outcomes with metadata (for chart toggle pills)
   const outcomeOptions = useMemo(
     () =>
-      outcomes.map((outcome, index) => ({
-        id: outcome.id || `outcome-${index}`,
-        label: outcome.label,
-        color: seriesVar(index),
+      outcomeMeta.map((meta) => ({
+        id: meta.id,
+        label: meta.label,
+        color: meta.color,
       })),
-    [outcomes],
+    [outcomeMeta],
   );
 
-  const outcomeSeries = useMemo(() => {
-    return tokenMappings.map((mapping, idx) => {
-      const clobTokenId = mapping?.clobTokenId;
-      const data = (clobTokenId && multiPriceQuery.data?.history?.[clobTokenId])
-        ? multiPriceQuery.data.history[clobTokenId]
-        : [];
-      const option = outcomeOptions.find((o) => o.id === mapping?.marketId);
-      return {
-        id: mapping?.marketId ?? "",
-        label: option?.label ?? "",
-        color: option?.color ?? seriesVar(idx),
-        data,
-        clobTokenId: clobTokenId ?? "",
-      };
-    });
-  }, [multiPriceQuery.data, tokenMappings, outcomeOptions]);
+  const fetchingOutcomeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const meta of outcomeMeta) {
+      if (meta.clobTokenId && fetchingTokenIds.has(meta.clobTokenId)) {
+        set.add(meta.id);
+      }
+    }
+    return set;
+  }, [outcomeMeta, fetchingTokenIds]);
+
+  const outcomeSeries = useMemo(
+    () =>
+      outcomeMeta.map((meta) => ({
+        id: meta.id,
+        label: meta.label,
+        color: meta.color,
+        data: meta.clobTokenId ? historyByToken[meta.clobTokenId] ?? [] : [],
+        clobTokenId: meta.clobTokenId,
+      })),
+    [outcomeMeta, historyByToken],
+  );
 
   const handleRetry = () => {
     window.location.reload();
@@ -185,8 +206,9 @@ export default function MarketDetailPage() {
             outcomeOptions={outcomeOptions}
             outcomeSeries={outcomeSeries}
             visibleOutcomes={visibleOutcomes}
+            fetchingOutcomeIds={fetchingOutcomeIds}
             onToggleOutcome={toggleOutcomeVisibility}
-            loading={multiPriceQuery.isPending}
+            loading={isLoadingAny}
             height={500}
           />
           <EventMarketsPanel conditionIds={conditionIds} />

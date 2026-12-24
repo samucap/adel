@@ -15,7 +15,7 @@ export function PanelStatus({
     children: ReactNode
 }) {
     if (query.isPending) {
-        return <div className="min-h-32 flex-1 animate-pulse bg-muted/40" />
+        return <div className="min-h-0 flex-1 animate-pulse bg-muted/40" />
     }
     if (query.isError) {
         return (

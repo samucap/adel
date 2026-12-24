@@ -43,6 +43,7 @@ export interface Outcome {
     color?: string;      // Hex color from API for visual differentiation
     change24h?: number;  // 0.05 (+5%)
     isWinner?: boolean;  // If true, highlight this row (Backend calculated)
+    status?: string;     // Market status from /events-v2 (e.g. "active", "closed")
     sportsMarketType?: string; // For sports events: "winner", "over/under", etc.
     clobTokenIds: string; // "[\"115556263888245616435851357148058235707004733438163639091106356867234218207169\", \"77121637225348873006259930776623502125079210522997384841464684944292365296940\"]"
 }

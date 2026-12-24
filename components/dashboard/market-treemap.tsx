@@ -2,6 +2,7 @@
 
 import { ResponsiveContainer, Treemap, Tooltip } from "recharts"
 import { useState, useEffect } from "react"
+import { LayoutGrid } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Card } from "@/components/ui/card"
 import { PanelHeader } from "@/components/dashboard/panel-header"
@@ -115,11 +116,10 @@ export function MarketTreemap() {
         category: leaf.category,
     }))
 
-    if (!mounted || query.isPending) return <Card className="h-full animate-pulse" />;
-
     return (
         <Card className="h-full">
             <PanelHeader
+                icon={LayoutGrid}
                 title="Market Momentum Map"
                 actions={
                     <div className="flex items-center gap-3 text-xs text-muted-foreground">
@@ -128,25 +128,29 @@ export function MarketTreemap() {
                     </div>
                 }
             />
-            <PanelStatus query={query} empty={treemapData.length === 0} emptyText="No category volume in the latest snapshot.">
-                <div className="relative min-h-72 flex-1">
-                    <div className="absolute inset-0">
-                        <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 200 }}>
-                            <Treemap
-                                data={treemapData}
-                                dataKey="value"
-                                aspectRatio={4 / 3}
-                                content={<CustomContent />}
-                                isAnimationActive={true}
-                                animationDuration={750}
-                                animationEasing="ease-out"
-                            >
-                                <Tooltip content={<CustomTooltip />} cursor={false} />
-                            </Treemap>
-                        </ResponsiveContainer>
+            {!mounted ? (
+                <div className="min-h-0 flex-1 animate-pulse bg-muted/40" />
+            ) : (
+                <PanelStatus query={query} empty={treemapData.length === 0} emptyText="No category volume in the latest snapshot.">
+                    <div className="relative min-h-0 flex-1">
+                        <div className="absolute inset-0">
+                            <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 200 }}>
+                                <Treemap
+                                    data={treemapData}
+                                    dataKey="value"
+                                    aspectRatio={4 / 3}
+                                    content={<CustomContent />}
+                                    isAnimationActive={true}
+                                    animationDuration={750}
+                                    animationEasing="ease-out"
+                                >
+                                    <Tooltip content={<CustomTooltip />} cursor={false} />
+                                </Treemap>
+                            </ResponsiveContainer>
+                        </div>
                     </div>
-                </div>
-            </PanelStatus>
+                </PanelStatus>
+            )}
         </Card>
     )
 }

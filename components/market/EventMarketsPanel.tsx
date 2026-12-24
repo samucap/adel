@@ -130,7 +130,7 @@ export function EventMarketsPanel({ conditionIds }: EventMarketsPanelProps = {})
     )
   }
 
-  
+
 
   return (
     <div className="flex h-120 flex-col overflow-hidden rounded-lg border border-border bg-card">

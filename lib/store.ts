@@ -7,24 +7,21 @@ import { useEventStore } from "@/stores/eventStore"
 
 export interface FilterOptions {
     tag_id?: string
-    // Time remaining
+    exclude_tag_id?: string
+    // Time remaining / end date bounds
+    end_date_min?: string       // ISO date string lower bound
     end_date_max?: string       // ISO date string upper bound
-    // Created date  
+    // Created / start date bounds
     start_date_min?: string     // ISO date string lower bound
-    // Outcome prices
-    outcome_price_min?: number  // decimal 0-1
-    outcome_price_max?: number
-    // Min Spread (cents → basis points for API)
-    spread_max?: number
-    // Min Volume
-    volumeMin?: number
-    // Min Liquidity
-    liquidityMin?: number
-    // Min Daily Reward
-    rewardMin?: number
-    // Status
-    active?: boolean
-    closed?: boolean
+    start_date_max?: string     // ISO date string upper bound
+    // Volume bounds
+    volume_min?: number
+    volume_max?: number
+    // Liquidity bounds
+    liquidity_min?: number
+    liquidity_max?: number
+    // Status ("true" | "false" | "any"; default false)
+    closed?: boolean | "any"
 }
 
 interface AppState {
@@ -34,10 +31,13 @@ interface AppState {
     topNavError: string | null
     currCat: string
 
-    // Events list
+    // Events list & keyset pagination
     events: CleanEvent[]
     eventsLoading: boolean
+    loadingMore: boolean
     eventsError: string | null
+    nextCursor: string | null
+    hasMore: boolean
 
     // UI State - Filters and Sorting
     sortBy: string
@@ -57,6 +57,7 @@ interface AppState {
     setSearchQuery: (query: string) => void
     loadCats: () => Promise<void>
     loadEvents: (category?: string) => Promise<void>
+    loadMoreEvents: () => Promise<void>
 
     // Event navigation helper
     navigateToEvent: (eventId: string) => void
@@ -71,7 +72,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     events: [],
     eventsLoading: false,
+    loadingMore: false,
     eventsError: null,
+    nextCursor: null,
+    hasMore: false,
 
     // UI State
     sortBy: "volume24hr",
@@ -116,20 +120,53 @@ export const useAppStore = create<AppState>((set, get) => ({
             set({ currCat: category })
         }
         const activeCat = category || get().currCat
-        set({ eventsLoading: true, eventsError: null })
+        // Reset cursor state whenever category, filters, or sort change
+        set({ eventsLoading: true, eventsError: null, nextCursor: null, hasMore: false })
         try {
             const { filters, sortBy, sortOrder } = get()
             const catParam = activeCat !== "all" ? activeCat : undefined
-            const events = await fetchEvents(catParam, filters, sortBy, sortOrder === 'asc')
-            set({ events, eventsLoading: false })
+            const result = await fetchEvents(catParam, filters, sortBy, sortOrder === 'asc')
+            set({
+                events: result.events,
+                nextCursor: result.nextCursor ?? null,
+                hasMore: result.hasMore,
+                eventsLoading: false,
+            })
         } catch (error) {
             const errorMsg = error instanceof Error ? error.message : "Failed to load events"
             console.error("Failed to load events:", error)
             set({
                 events: MOCK_CLEAN_EVENTS,
+                nextCursor: null,
+                hasMore: false,
                 eventsLoading: false,
-                eventsError: errorMsg
+                eventsError: errorMsg,
             })
+        }
+    },
+
+    loadMoreEvents: async () => {
+        const { nextCursor, loadingMore, eventsLoading, currCat, filters, sortBy, sortOrder, events } = get()
+        if (!nextCursor || loadingMore || eventsLoading) return
+
+        set({ loadingMore: true, eventsError: null })
+        try {
+            const catParam = currCat !== "all" ? currCat : undefined
+            const result = await fetchEvents(catParam, filters, sortBy, sortOrder === 'asc', {
+                afterCursor: nextCursor,
+            })
+            const existingIds = new Set(events.map((e) => e.id))
+            const merged = [...events, ...result.events.filter((e) => !existingIds.has(e.id))]
+            set({
+                events: merged,
+                nextCursor: result.nextCursor ?? null,
+                hasMore: result.hasMore,
+                loadingMore: false,
+            })
+        } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : "Failed to load more events"
+            console.error("Failed to load more events:", error)
+            set({ loadingMore: false, eventsError: errorMsg })
         }
     },
 

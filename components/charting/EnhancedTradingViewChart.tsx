@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState, useCallback, useLayoutEffect } from 'react'
-import { Maximize2, Minimize2, BarChart3, Wifi, WifiOff, TrendingUp, Eye, EyeOff } from 'lucide-react'
+import { Maximize2, Minimize2, BarChart3, Wifi, WifiOff, TrendingUp, Eye, EyeOff, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { useEventStore } from '@/stores/eventStore'
@@ -61,8 +61,9 @@ interface TooltipData {
 
 interface EnhancedTradingViewChartProps {
   outcomeOptions: OutcomeOption[]   // ALL outcomes (for toggle pills)
-  outcomeSeries: OutcomeSeries[]    // Visible outcomes with data (for lines)
+  outcomeSeries: OutcomeSeries[]    // Outcomes with YES price history
   visibleOutcomes: Set<string>
+  fetchingOutcomeIds?: Set<string>
   onToggleOutcome: (outcomeId: string) => void
   loading?: boolean
   height?: number
@@ -73,16 +74,27 @@ export function EnhancedTradingViewChart({
   outcomeOptions,
   outcomeSeries,
   visibleOutcomes,
+  fetchingOutcomeIds,
   onToggleOutcome,
   loading = false,
   height = 400,
   className = ''
 }: EnhancedTradingViewChartProps) {
   const containerRef = useRef<HTMLDivElement>(null)
+  const subscribedTokensRef = useRef<Set<string>>(new Set())
   const chartApiRef = useRef<{
     isRemoved: boolean
     api: IChartApi | null
-    seriesMap: Map<string, { series: ISeriesApi<"Line">, label: string, color: string, clobTokenId?: string, dataKey: string, visible: boolean }>
+    seriesMap: Map<string, {
+      series: ISeriesApi<"Line">
+      label: string
+      color: string
+      clobTokenId?: string
+      dataKey: string
+      intervalKey: string
+      lastTime: number
+      visible: boolean
+    }>
   }>({
     isRemoved: false,
     api: null,
@@ -94,43 +106,82 @@ export function EnhancedTradingViewChart({
   const [tooltipData, setTooltipData] = useState<TooltipData | null>(null)
 
 
-  const { currMkt, selectedOutcome, chartInterval, setChartInterval } = useEventStore()
-  const { isConnected, connectionStatus } = usePolymarketWebSocket()
+  const { currMkt, chartInterval, setChartInterval } = useEventStore()
+  const { connectionStatus } = usePolymarketWebSocket()
 
-  // WebSocket integration for real-time updates
+  // Keep batched WS subscriptions synced to all currently visible outcomes' YES tokens
   useEffect(() => {
-    if (!isConnected) return
-
-    let cleanupPrice: (() => void) | undefined
-
-    try {
-      cleanupPrice = polymarketWS.onPriceUpdate((data) => {
-        // Update the chart series if it exists in our series map
-        const matchingInfo = Array.from(chartApiRef.current.seriesMap.values())
-          .find(info => info.clobTokenId === data.tokenId);
-        if (matchingInfo?.series && typeof data.price === 'number') {
-          try {
-            matchingInfo.series.update({
-              time: Math.floor(Date.now() / 1000) as UTCTimestamp,
-              value: priceToPercent(data.price),
-            });
-          } catch (error) {
-            console.warn('Error updating chart series:', error);
-          }
-        }
-      })
-    } catch (error) {
-      console.warn('Error setting up WebSocket listeners:', error)
-    }
-
-    return () => {
-      try {
-        cleanupPrice?.()
-      } catch (error) {
-        console.warn('Error cleaning up WebSocket listeners:', error)
+    const nextTokens = new Set<string>()
+    for (const series of outcomeSeries) {
+      if (visibleOutcomes.has(series.id) && series.clobTokenId) {
+        nextTokens.add(series.clobTokenId)
       }
     }
-  }, [isConnected])
+
+    const prevTokens = subscribedTokensRef.current
+    const toAdd: string[] = []
+    const toRemove: string[] = []
+
+    for (const tokenId of nextTokens) {
+      if (!prevTokens.has(tokenId)) {
+        toAdd.push(tokenId)
+        prevTokens.add(tokenId)
+      }
+    }
+    for (const tokenId of Array.from(prevTokens)) {
+      if (!nextTokens.has(tokenId)) {
+        toRemove.push(tokenId)
+        prevTokens.delete(tokenId)
+      }
+    }
+
+    if (toAdd.length > 0) {
+      polymarketWS.subscribeAssets(toAdd)
+      polymarketWS.connect()
+    }
+    if (toRemove.length > 0) {
+      polymarketWS.unsubscribeAssets(toRemove)
+    }
+  }, [outcomeSeries, visibleOutcomes])
+
+  useEffect(() => {
+    return () => {
+      const remaining = Array.from(subscribedTokensRef.current)
+      if (remaining.length > 0) {
+        polymarketWS.unsubscribeAssets(remaining)
+      }
+      subscribedTokensRef.current.clear()
+    }
+  }, [])
+
+  // Live chart updates from WS last_trade_price events (avoids orderbook limit-order spikes)
+  useEffect(() => {
+    const offTrade = polymarketWS.onTradeUpdate((trade) => {
+      if (!trade.tokenId || !Number.isFinite(trade.price)) return
+      const tradeSec = trade.timestamp > 1e12
+        ? Math.floor(trade.timestamp / 1000)
+        : Math.floor(trade.timestamp)
+      if (tradeSec <= 0) return
+
+      for (const info of chartApiRef.current.seriesMap.values()) {
+        if (!info.visible || info.clobTokenId !== trade.tokenId) continue
+        const nextTime = info.lastTime > 0 ? Math.max(tradeSec, info.lastTime) : tradeSec
+        try {
+          info.series.update({
+            time: nextTime as UTCTimestamp,
+            value: priceToPercent(trade.price),
+          })
+          info.lastTime = nextTime
+        } catch (error) {
+          console.warn('Error updating chart series:', error)
+        }
+      }
+    })
+
+    return () => {
+      offTrade()
+    }
+  }, [])
 
   // Chart lifecycle with useLayoutEffect (like example.ts)
   useLayoutEffect(() => {
@@ -270,17 +321,22 @@ export function EnhancedTradingViewChart({
           color: series.color,
           clobTokenId: series.clobTokenId,
           dataKey: "",
+          intervalKey: "",
+          lastTime: 0,
           visible: show,
         }
         seriesMap.set(series.id, seriesInfo)
       }
 
       const last = points[points.length - 1]
-      const dataKey = last ? `${points.length}:${points[0].time}:${last.time}:${last.value}` : ""
-      const keepWhileLoading = points.length === 0 && loading && seriesInfo.dataKey !== ""
-      if (!keepWhileLoading && dataKey !== seriesInfo.dataKey) {
+      const dataKey = last ? `${chartInterval}:${points.length}:${points[0].time}:${last.time}:${last.value}` : ""
+      const isFetchingThis = Boolean(fetchingOutcomeIds?.has(series.id)) || loading
+      const keepWhileLoading = points.length === 0 && isFetchingThis && seriesInfo.dataKey !== ""
+      if (!keepWhileLoading && (dataKey !== seriesInfo.dataKey || seriesInfo.intervalKey !== chartInterval)) {
         seriesInfo.series.setData(points)
         seriesInfo.dataKey = dataKey
+        seriesInfo.intervalKey = chartInterval
+        seriesInfo.lastTime = last ? Number(last.time) : 0
         dataChanged = true
       }
 
@@ -291,6 +347,7 @@ export function EnhancedTradingViewChart({
           lastValueVisible: show,
         })
         seriesInfo.visible = show
+        if (show) dataChanged = true
       }
       seriesInfo.label = series.label
       seriesInfo.color = series.color
@@ -304,7 +361,7 @@ export function EnhancedTradingViewChart({
         console.warn('Error fitting content:', error)
       }
     }
-  }, [outcomeSeries, visibleOutcomes, loading])
+  }, [outcomeSeries, visibleOutcomes, loading, chartInterval, fetchingOutcomeIds])
 
   const toggleFullscreen = () => {
     setIsFullscreen(!isFullscreen)
@@ -330,9 +387,11 @@ export function EnhancedTradingViewChart({
           <div className="flex flex-wrap items-center gap-1">
             {outcomeOptions.map((option, i) => {
               const isVisible = visibleOutcomes.has(option.id)
+              const isFetching = Boolean(fetchingOutcomeIds?.has(option.id))
               return (
                 <button
                   key={`${option.id}-${i}`}
+                  type="button"
                   onClick={() => onToggleOutcome(option.id)}
                   aria-pressed={isVisible}
                   className={cn(
@@ -344,7 +403,13 @@ export function EnhancedTradingViewChart({
                 >
                   <span className="size-2 rounded-full" style={{ backgroundColor: option.color }} />
                   <span className="max-w-24 truncate">{option.label}</span>
-                  {isVisible ? <Eye className="size-3" /> : <EyeOff className="size-3" />}
+                  {isFetching ? (
+                    <Loader2 className="size-3 animate-spin" />
+                  ) : isVisible ? (
+                    <Eye className="size-3" />
+                  ) : (
+                    <EyeOff className="size-3" />
+                  )}
                 </button>
               )
             })}
